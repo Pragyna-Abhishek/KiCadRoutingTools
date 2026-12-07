@@ -299,8 +299,8 @@ def _diagnose_blocked_start(obstacles: 'GridObstacleMap', cells: List, label: st
             if blocked_positions:
                 blockers = _identify_blocking_obstacles(blocked_positions, pcb_data, config, current_net_id)
                 if blockers:
-                    # Sort by count descending
-                    sorted_blockers = sorted(blockers.items(), key=lambda x: x[1][1], reverse=True)
+                    # Sort by count descending, ties by name then net id (deterministic [:5] cut)
+                    sorted_blockers = sorted(blockers.items(), key=lambda x: (-x[1][1], x[1][0], x[0]))
                     blocker_strs = [f"{name}({count})" for net_id, (name, count) in sorted_blockers[:5]]
                     print(f"{print_prefix}    Blocking obstacles: {', '.join(blocker_strs)}")
 
