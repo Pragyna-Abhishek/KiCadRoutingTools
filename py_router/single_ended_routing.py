@@ -1312,6 +1312,21 @@ def _identify_blocking_obstacles(
 _DEFERRED_DIAG: Optional[List[str]] = None
 
 
+def _blocker_strs(blockers: Dict, limit: int = 5) -> List[str]:
+    """Format the top blockers: count descending, ties broken by name then net id.
+
+    Say WHICH KIND of copper blocks: "GPIO7(1 pad)" is not a rip candidate;
+    "GPIO7(2 track)" is. Without the tie-break, equal-count blockers were cut
+    by [:limit] in dict-fill order, so identical runs printed different sets.
+    """
+    ordered = sorted(blockers.items(), key=lambda kv: (-kv[1][1], kv[1][0], kv[0]))
+    out = []
+    for _bnid, (name, _tot, tc, pc) in ordered[:limit]:
+        parts = ([f"{tc} track"] if tc else []) + ([f"{pc} pad"] if pc else [])
+        out.append(f"{name}({', '.join(parts) or 0})")
+    return out
+
+
 def _diag(msg: str) -> None:
     """Emit a search diagnostic: live, or into the active per-net capture."""
     if _DEFERRED_DIAG is None:
@@ -1442,16 +1457,7 @@ def _diagnose_blocked_start(obstacles: 'GridObstacleMap', cells: List, label: st
             if blocked_positions:
                 blockers = _identify_blocking_obstacles(blocked_positions, pcb_data, config, current_net_id)
                 if blockers:
-                    # Sort by count descending; say WHICH KIND of copper blocks.
-                    # "GPIO7(1 pad)" is not a rip candidate; "GPIO7(2 track)"
-                    # is -- the merged count used to read identically.
-                    sorted_blockers = sorted(blockers.items(),
-                                             key=lambda x: x[1][1], reverse=True)
-                    blocker_strs = []
-                    for _bnid, (name, _tot, tc, pc) in sorted_blockers[:5]:
-                        parts = ([f"{tc} track"] if tc else []) \
-                            + ([f"{pc} pad"] if pc else [])
-                        blocker_strs.append(f"{name}({', '.join(parts) or 0})")
+                    blocker_strs = _blocker_strs(blockers)
                     _diag(f"{print_prefix}    Blocking obstacles: {', '.join(blocker_strs)}")
                     # NOTE (1a903195, reverted here): this used to ALSO feed the
                     # track-blocking identities into `pcb_data._stuck_wall_blame`,
