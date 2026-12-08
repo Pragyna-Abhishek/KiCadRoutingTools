@@ -28,6 +28,129 @@ from obstacle_cache import update_net_obstacles_after_routing
 from terminal_colors import RED, GREEN, RESET
 
 
+def _retry_multipoint_taps_with_ripup(
+    state, net_id, net_name, tap_result, reroute_via_cells, obstacle_cache,
+    all_unrouted_net_ids, base_obstacles, gnd_net_id,
+):
+    """Rip up blockers of failed tap edges and reroute the whole multipoint net.
+
+    Deterministic: blockers are taken in analyze_frontier_blocking order (count,
+    then name, then net id), at most config.max_rip_up_count levels, each level
+    one more blocker, and each level reroutes main + taps from scratch.
+
+    Returns (new_result, ripped_items, reroute_via_cells). new_result is None when no
+    level reduced the number of failed tap edges; in that case every ripped net has
+    been restored and obstacles are prepared again for the caller's original result.
+    ripped_items is the (net_id, saved_result, ripped_ids, was_in_results) list the
+    caller must queue for reroute on success.
+    """
+    pcb_data = state.pcb_data
+    config = state.config
+    routed_net_ids = state.routed_net_ids
+    routed_net_paths = state.routed_net_paths
+    routed_results = state.routed_results
+    diff_pair_by_net_id = state.diff_pair_by_net_id
+    track_proximity_cache = state.track_proximity_cache
+    layer_map = state.layer_map
+    remaining_net_ids = state.remaining_net_ids
+    results = state.results
+
+    original_failed = tap_result.get('tap_edges_failed', 0)
+    blocked_cells = []
+    for edge_key in sorted(tap_result.get('failed_edge_blocking', {}), key=repr):
+        blocked_cells.extend(tap_result['failed_edge_blocking'][edge_key][0])
+    blocked_cells = sorted(set(blocked_cells))
+    if not blocked_cells or config.max_rip_up_count <= 0:
+        return None, [], reroute_via_cells
+
+    # Give the in-place obstacle map back before analysing and ripping.
+    if reroute_via_cells is not None and state.working_obstacles is not None:
+        restore_obstacles_inplace(state.working_obstacles, net_id,
+                                  state.net_obstacles_cache, reroute_via_cells)
+        reroute_via_cells = None
+
+    blockers = analyze_frontier_blocking(
+        blocked_cells, pcb_data, config, routed_net_paths,
+        exclude_net_ids={net_id}, obstacle_cache=obstacle_cache
+    )
+    print(f"  {net_name}: {original_failed} tap edge(s) failed, trying rip-up of blockers")
+    print_blocking_analysis(blockers)
+    rippable, _ = filter_rippable_blockers(
+        blockers, routed_results, diff_pair_by_net_id, get_canonical_net_id
+    )
+
+    def _prepare():
+        if state.working_obstacles is not None and state.net_obstacles_cache:
+            _, via_cells = prepare_obstacles_inplace(
+                state.working_obstacles, pcb_data, config, net_id,
+                all_unrouted_net_ids, routed_net_ids, track_proximity_cache, layer_map,
+                state.net_obstacles_cache,
+                state.ripped_route_layer_costs, state.ripped_route_via_positions
+            )
+            return state.working_obstacles, via_cells
+        obs, _ = build_single_ended_obstacles(
+            base_obstacles, pcb_data, config, routed_net_ids, remaining_net_ids,
+            all_unrouted_net_ids, net_id, gnd_net_id, track_proximity_cache, layer_map,
+            ripped_route_layer_costs=state.ripped_route_layer_costs,
+            ripped_route_via_positions=state.ripped_route_via_positions
+        )
+        return obs, None
+
+    ripped_items = []
+    for N in range(1, min(config.max_rip_up_count, len(rippable)) + 1):
+        blocker = rippable[N - 1]
+        if blocker.net_id not in routed_results:
+            break
+        print(f"  Tap rip-up N={N}: ripping {blocker.net_name}")
+        saved, ripped_ids, was_in_results = rip_up_net(
+            blocker.net_id, pcb_data, routed_net_ids, routed_net_paths,
+            routed_results, diff_pair_by_net_id, remaining_net_ids,
+            results, config, track_proximity_cache,
+            state.working_obstacles, state.net_obstacles_cache,
+            state.ripped_route_layer_costs, state.ripped_route_via_positions,
+            layer_map
+        )
+        if saved is None:
+            break
+        ripped_items.append((blocker.net_id, saved, ripped_ids, was_in_results))
+        for rid in ripped_ids:
+            invalidate_obstacle_cache(obstacle_cache, rid)
+            record_net_event(state, rid, "ripped_by", {
+                "ripping_net_id": net_id,
+                "ripping_net_name": net_name,
+                "reason": f"reroute_loop tap rip-up N={N}",
+                "N": N
+            })
+
+        obstacles, via_cells = _prepare()
+        pads = get_multipoint_net_pads(pcb_data, net_id, config)
+        retry = None
+        if pads:
+            main = route_multipoint_main(pcb_data, net_id, config, obstacles, pads)
+            if main and not main.get('failed') and main.get('is_multipoint'):
+                retry = route_multipoint_taps(pcb_data, net_id, config, obstacles, main) or main
+        if retry and not retry.get('failed') and retry.get('tap_edges_failed', 0) < original_failed:
+            print(f"  Tap rip-up N={N} SUCCESS: {original_failed} -> {retry.get('tap_edges_failed', 0)} failed tap edge(s)")
+            invalidate_obstacle_cache(obstacle_cache, net_id)
+            return retry, ripped_items, via_cells
+        print(f"  Tap rip-up N={N} did not help")
+        if via_cells is not None and state.working_obstacles is not None:
+            restore_obstacles_inplace(state.working_obstacles, net_id,
+                                      state.net_obstacles_cache, via_cells)
+
+    for rid, saved, ripped_ids, was_in_results in reversed(ripped_items):
+        restore_net(rid, saved, ripped_ids, was_in_results,
+                    pcb_data, routed_net_ids, routed_net_paths,
+                    routed_results, diff_pair_by_net_id, remaining_net_ids,
+                    results, config, track_proximity_cache, layer_map,
+                    state.working_obstacles, state.net_obstacles_cache,
+                    state.ripped_route_layer_costs, state.ripped_route_via_positions)
+    if ripped_items:
+        print(f"  {RED}Tap rip-up failed, restored {len(ripped_items)} net(s){RESET}")
+    _, reroute_via_cells = _prepare()
+    return None, [], reroute_via_cells
+
+
 def run_reroute_loop(
     state: RoutingState,
     route_index_start: int = 0,
@@ -167,6 +290,33 @@ def run_reroute_loop(
                         # Remove from pending_multipoint_nets since Phase 3 is now complete
                         if ripped_net_id in state.pending_multipoint_nets:
                             del state.pending_multipoint_nets[ripped_net_id]
+
+                        # Failed taps: rip up the nets sealing them and reroute (bounded, deterministic)
+                        if (final_failed_pads and tap_result.get('failed_edge_blocking')
+                                and routed_net_paths and config.max_rip_up_count > 0):
+                            tap_retry, tap_ripped, reroute_via_cells = _retry_multipoint_taps_with_ripup(
+                                state, ripped_net_id, ripped_net_name, tap_result, reroute_via_cells,
+                                obstacle_cache, all_unrouted_net_ids, base_obstacles, gnd_net_id
+                            )
+                            if tap_retry is not None:
+                                result = tap_retry
+                                for net_id_tmp, _saved, _ids, was_in_results in tap_ripped:
+                                    if was_in_results:
+                                        successful -= 1
+                                    if net_id_tmp in diff_pair_by_net_id:
+                                        pair_name_tmp, pair_tmp = diff_pair_by_net_id[net_id_tmp]
+                                        if pair_tmp.p_net_id not in queued_net_ids:
+                                            reroute_queue.append(('diff_pair', pair_name_tmp, pair_tmp))
+                                            queued_net_ids.add(pair_tmp.p_net_id)
+                                    elif net_id_tmp not in queued_net_ids:
+                                        net_tmp = pcb_data.nets.get(net_id_tmp)
+                                        reroute_queue.append(('single', net_tmp.name if net_tmp else f"Net {net_id_tmp}", net_id_tmp))
+                                        queued_net_ids.add(net_id_tmp)
+                                rip_and_retry_history.add((ripped_net_id, frozenset(
+                                    get_canonical_net_id(i[0], diff_pair_by_net_id) for i in tap_ripped)))
+                                final_failed_pads = result.get('failed_pads_info', [])
+                                for pad in final_failed_pads:
+                                    print(f"    {RED}FAILED: {ripped_net_name} - {pad['component_ref']} pad {pad['pad_number']} at ({pad['x']:.2f}, {pad['y']:.2f}) not connected{RESET}")
             else:
                 result = route_net_with_obstacles(pcb_data, ripped_net_id, config, obstacles)
             elapsed = time.time() - start_time
@@ -177,7 +327,10 @@ def run_reroute_loop(
                 route_length = routed_length + stub_length
                 result['route_length'] = route_length
                 result['stub_length'] = stub_length
-                print(f"  REROUTE SUCCESS: {len(result['new_segments'])} segments, {len(result.get('new_vias', []))} vias, length={route_length:.2f}mm (stubs={stub_length:.2f}mm) ({elapsed:.2f}s)")
+                unconnected_pads = len(result.get('failed_pads_info') or [])
+                outcome = "REROUTE PARTIAL" if unconnected_pads else "REROUTE SUCCESS"
+                unconnected_note = f", {unconnected_pads} pad(s) UNCONNECTED" if unconnected_pads else ""
+                print(f"  {outcome}: {len(result['new_segments'])} segments, {len(result.get('new_vias', []))} vias, length={route_length:.2f}mm (stubs={stub_length:.2f}mm){unconnected_note} ({elapsed:.2f}s)")
                 results.append(result)
                 successful += 1
                 total_iterations += result['iterations']
